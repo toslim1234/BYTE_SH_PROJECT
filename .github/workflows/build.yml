@@ -35,132 +35,64 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          lfs: true
 
-      # Previous failure:
-      #   ls: jni/include/external/*-arm64-v8a/lib/libcurl.a — No such file
-      # Resolve prebuilts from several layouts, then normalize into one path
-      # that Preflight / Android.mk can rely on.
-      - name: Resolve prebuilt static libs
-        id: prebuilt
+      # The one thing that broke the previous run: the prebuilt static libs were
+      # never committed (they were caught by a "*.a" gitignore rule). This step
+      # checks the exact files and names the missing one, instead of a vague
+      # linker error 10 minutes in.
+      - name: Check prebuilt static libs
         run: |
           set -euo pipefail
-
-          ABI="${TARGET_ABI}"
-          NEED=(libcurl.a libssl.a libcrypto.a)
-          DEST_DIR="jni/include/external/ci-${ABI}/lib"
-          mkdir -p "$DEST_DIR"
-
-          find_one() {
-            local name="$1"
-            local f
-            # Preferred layout (what the old preflight expected)
-            for f in jni/include/external/*-"${ABI}"/lib/"${name}"; do
-              if [ -f "$f" ] && [ -s "$f" ]; then echo "$f"; return 0; fi
-            done
-            # Common alternate layouts in this family of trees
-            for f in \
-              "jni/include/external/${ABI}/lib/${name}" \
-              "jni/prebuilt/${ABI}/${name}" \
-              "jni/prebuilt/${ABI}/lib/${name}" \
-              "jni/libs/${ABI}/${name}" \
-              "jni/src/static/curl/${ABI}/${name}" \
-              "jni/src/static/openssl/${ABI}/${name}" \
-              "jni/src/static/ssl/${ABI}/${name}" \
-              "external/${ABI}/lib/${name}" \
-              "third_party/${ABI}/${name}"
-            do
-              if [ -f "$f" ] && [ -s "$f" ]; then echo "$f"; return 0; fi
-            done
-            # Last resort: any path under jni/ ending with /lib/name or /ABI/name
-            f="$(find jni -type f -name "${name}" 2>/dev/null | head -n1 || true)"
-            if [ -n "$f" ] && [ -s "$f" ]; then echo "$f"; return 0; fi
-            return 1
-          }
-
+          declare -A LIBS=(
+            [jni/include/external/curl-android-${TARGET_ABI}/lib/libcurl.a]=curl
+            [jni/include/external/openssl-android-${TARGET_ABI}/lib/libssl.a]=openssl
+            [jni/include/external/openssl-android-${TARGET_ABI}/lib/libcrypto.a]=openssl
+          )
           missing=0
-          for name in "${NEED[@]}"; do
-            if src="$(find_one "$name")"; then
-              cp -f "$src" "${DEST_DIR}/${name}"
-              echo "OK  ${name} <- ${src}"
+          for f in "${!LIBS[@]}"; do
+            if [ -s "$f" ]; then
+              printf 'OK   %-9s %8s bytes  %s\n' "${LIBS[$f]}" "$(stat -c%s "$f")" "$f"
             else
-              echo "::error::prebuilt ${name} not found for ${ABI}"
+              echo "::error file=$f::missing prebuilt ${LIBS[$f]} ($f)"
               missing=1
             fi
           done
-
           if [ "$missing" -ne 0 ]; then
-            echo ""
-            echo "Searched under jni/include/external/*-${ABI}/lib/ and common fallbacks."
-            echo "Add these files to the repo (or Git LFS), for example:"
-            echo "  jni/include/external/openssl-${ABI}/lib/libcurl.a"
-            echo "  jni/include/external/openssl-${ABI}/lib/libssl.a"
-            echo "  jni/include/external/openssl-${ABI}/lib/libcrypto.a"
-            echo ""
-            echo "Tree (jni/, depth 4):"
-            find jni -maxdepth 4 -type d 2>/dev/null | head -80 || true
-            find jni -name '*.a' 2>/dev/null | head -40 || true
+            echo "These are committed blobs, not build outputs. Commit them with:"
+            echo "  git add jni/include/external/curl-android-${TARGET_ABI}/lib jni/include/external/openssl-android-${TARGET_ABI}/lib"
             exit 1
           fi
-
-          ls -la "$DEST_DIR"
-          echo "PREBUILT_LIB_DIR=${DEST_DIR}" >> "$GITHUB_ENV"
-
-      - name: Preflight
-        run: |
-          set -euo pipefail
-          echo "sha: $(git rev-parse --short HEAD)"
-          echo "branch: ${GITHUB_REF}"
           test -f jni/Android.mk      || { echo "::error::jni/Android.mk missing"; exit 1; }
           test -f jni/Application.mk  || { echo "::error::jni/Application.mk missing"; exit 1; }
-
-          for f in libcurl.a libssl.a libcrypto.a; do
-            test -s "jni/include/external/ci-${TARGET_ABI}/lib/$f" \
-              || { echo "::error::normalized prebuilt $f missing"; exit 1; }
-            ls -l "jni/include/external/ci-${TARGET_ABI}/lib/$f"
-          done
-
-          # Also satisfy the original glob used by Android.mk / docs
-          test -s jni/include/external/*-"${TARGET_ABI}"/lib/libcurl.a
-
           cat jni/Application.mk
 
-          if [ -f jni/src/Memory/Memory.cpp ] && grep -q 'zip_open' jni/src/Memory/Memory.cpp; then
-            if ! grep -q 'zip\.cpp' jni/Android.mk; then
-              echo "::warning file=jni/Android.mk::zip.cpp not compiled (dead code today, link error if used)"
-            fi
-          fi
+      - name: Restore NDK cache
+        id: ndk_cache
+        uses: actions/cache@v4
+        with:
+          path: ~/android-ndk-${{ env.NDK_RELEASE }}
+          key: ndk-${{ env.NDK_RELEASE }}-linux-x86_64-v1
 
       - name: Install NDK ${{ env.NDK_RELEASE }}
-        id: ndk
-        continue-on-error: true
-        uses: nttld/setup-ndk@v1
-        with:
-          ndk-version: r21e
-          add-to-path: true
-
-      - name: NDK fallback (direct download)
-        if: steps.ndk.outcome == 'failure'
+        if: steps.ndk_cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          echo "::warning::setup-ndk action failed, falling back to direct download"
-          curl -fL --retry 3 --retry-delay 5 -o /tmp/ndk.zip "$NDK_ZIP_URL"
-          unzip -q /tmp/ndk.zip -d "$HOME"
-          echo "$HOME/android-ndk-${NDK_RELEASE}" >> "$GITHUB_PATH"
-          echo "ANDROID_NDK_HOME=$HOME/android-ndk-${NDK_RELEASE}" >> "$GITHUB_ENV"
+          curl -fL --retry 5 --retry-delay 5 --retry-all-errors \
+               -o "$RUNNER_TEMP/ndk.zip" "$NDK_ZIP_URL"
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$HOME"
+          test -x "$HOME/android-ndk-${NDK_RELEASE}/ndk-build"
 
-      - name: Verify toolchain
+      - name: Configure NDK
         run: |
           set -euo pipefail
-          command -v ndk-build || { echo "::error::ndk-build not on PATH"; exit 1; }
-          ndk-build --version
-          echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-<unset>}"
-          # clang may not be on PATH for older NDK; ndk-build is enough
-          command -v clang >/dev/null && clang --version | head -1 || true
+          NDK_DIR="$HOME/android-ndk-${NDK_RELEASE}"
+          test -x "$NDK_DIR/ndk-build" || { echo "::error::NDK not installed at $NDK_DIR"; exit 1; }
+          echo "$NDK_DIR" >> "$GITHUB_PATH"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          "$NDK_DIR/ndk-build" --version
 
       - name: Build
         run: |
-          set -euo pipefail
           set -o pipefail
           ndk-build -B APP_ABI="${TARGET_ABI}" -j"$(nproc)" 2>&1 | tee build.log
 
@@ -168,19 +100,13 @@ jobs:
         run: |
           set -euo pipefail
           BIN="libs/${TARGET_ABI}/${MODULE_NAME}"
-          test -s "$BIN" || {
-            echo "::error::build produced no $BIN"
-            echo "libs tree:"
-            find libs -type f 2>/dev/null | head -50 || true
-            tail -100 build.log || true
-            exit 1
-          }
+          test -s "$BIN" || { echo "::error::build produced no $BIN"; exit 1; }
           ls -l "$BIN"
           {
             echo "### ${MODULE_NAME}"
             echo
             echo '```'
-            readelf -h "$BIN" | grep -E 'Class:|Machine:|Type:' || true
+            readelf -h "$BIN" | grep -E 'Class:|Machine:|Type:'
             readelf -d "$BIN" | grep NEEDED || true
             echo '```'
             echo

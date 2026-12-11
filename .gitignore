@@ -4,9 +4,11 @@ libs/
 build.log
 elf-info.txt
 *.o
-*.a
-*.so
 *.sha256
+
+# NOTE: never ignore *.a / *.so here. jni/include/external/*/lib/*.a are the
+# prebuilt libcurl/libssl/libcrypto that Android.mk links against; ignoring
+# them made CI fail with "prebuilt libcurl.a not found".
 
 # editor / backup
 *.bak
