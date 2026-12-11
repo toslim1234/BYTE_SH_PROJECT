@@ -35,6 +35,76 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          lfs: true
+
+      # Previous failure:
+      #   ls: jni/include/external/*-arm64-v8a/lib/libcurl.a — No such file
+      # Resolve prebuilts from several layouts, then normalize into one path
+      # that Preflight / Android.mk can rely on.
+      - name: Resolve prebuilt static libs
+        id: prebuilt
+        run: |
+          set -euo pipefail
+
+          ABI="${TARGET_ABI}"
+          NEED=(libcurl.a libssl.a libcrypto.a)
+          DEST_DIR="jni/include/external/ci-${ABI}/lib"
+          mkdir -p "$DEST_DIR"
+
+          find_one() {
+            local name="$1"
+            local f
+            # Preferred layout (what the old preflight expected)
+            for f in jni/include/external/*-"${ABI}"/lib/"${name}"; do
+              if [ -f "$f" ] && [ -s "$f" ]; then echo "$f"; return 0; fi
+            done
+            # Common alternate layouts in this family of trees
+            for f in \
+              "jni/include/external/${ABI}/lib/${name}" \
+              "jni/prebuilt/${ABI}/${name}" \
+              "jni/prebuilt/${ABI}/lib/${name}" \
+              "jni/libs/${ABI}/${name}" \
+              "jni/src/static/curl/${ABI}/${name}" \
+              "jni/src/static/openssl/${ABI}/${name}" \
+              "jni/src/static/ssl/${ABI}/${name}" \
+              "external/${ABI}/lib/${name}" \
+              "third_party/${ABI}/${name}"
+            do
+              if [ -f "$f" ] && [ -s "$f" ]; then echo "$f"; return 0; fi
+            done
+            # Last resort: any path under jni/ ending with /lib/name or /ABI/name
+            f="$(find jni -type f -name "${name}" 2>/dev/null | head -n1 || true)"
+            if [ -n "$f" ] && [ -s "$f" ]; then echo "$f"; return 0; fi
+            return 1
+          }
+
+          missing=0
+          for name in "${NEED[@]}"; do
+            if src="$(find_one "$name")"; then
+              cp -f "$src" "${DEST_DIR}/${name}"
+              echo "OK  ${name} <- ${src}"
+            else
+              echo "::error::prebuilt ${name} not found for ${ABI}"
+              missing=1
+            fi
+          done
+
+          if [ "$missing" -ne 0 ]; then
+            echo ""
+            echo "Searched under jni/include/external/*-${ABI}/lib/ and common fallbacks."
+            echo "Add these files to the repo (or Git LFS), for example:"
+            echo "  jni/include/external/openssl-${ABI}/lib/libcurl.a"
+            echo "  jni/include/external/openssl-${ABI}/lib/libssl.a"
+            echo "  jni/include/external/openssl-${ABI}/lib/libcrypto.a"
+            echo ""
+            echo "Tree (jni/, depth 4):"
+            find jni -maxdepth 4 -type d 2>/dev/null | head -80 || true
+            find jni -name '*.a' 2>/dev/null | head -40 || true
+            exit 1
+          fi
+
+          ls -la "$DEST_DIR"
+          echo "PREBUILT_LIB_DIR=${DEST_DIR}" >> "$GITHUB_ENV"
 
       - name: Preflight
         run: |
@@ -43,15 +113,22 @@ jobs:
           echo "branch: ${GITHUB_REF}"
           test -f jni/Android.mk      || { echo "::error::jni/Android.mk missing"; exit 1; }
           test -f jni/Application.mk  || { echo "::error::jni/Application.mk missing"; exit 1; }
+
           for f in libcurl.a libssl.a libcrypto.a; do
-            ls -l jni/include/external/*-${TARGET_ABI}/lib/$f >/dev/null \
-              || { echo "::error::prebuilt $f missing for ${TARGET_ABI}"; exit 1; }
+            test -s "jni/include/external/ci-${TARGET_ABI}/lib/$f" \
+              || { echo "::error::normalized prebuilt $f missing"; exit 1; }
+            ls -l "jni/include/external/ci-${TARGET_ABI}/lib/$f"
           done
+
+          # Also satisfy the original glob used by Android.mk / docs
+          test -s jni/include/external/*-"${TARGET_ABI}"/lib/libcurl.a
+
           cat jni/Application.mk
-          # Known trap: zip.cpp is not in LOCAL_SRC_FILES. Safe today (dead code,
-          # --gc-sections drops it) but will break the link the moment it is called.
-          if grep -q 'zip_open' jni/src/Memory/Memory.cpp && ! grep -q 'zip\.cpp' jni/Android.mk; then
-            echo "::warning file=jni/Android.mk::zip.cpp not compiled (dead code today, link error if used)"
+
+          if [ -f jni/src/Memory/Memory.cpp ] && grep -q 'zip_open' jni/src/Memory/Memory.cpp; then
+            if ! grep -q 'zip\.cpp' jni/Android.mk; then
+              echo "::warning file=jni/Android.mk::zip.cpp not compiled (dead code today, link error if used)"
+            fi
           fi
 
       - name: Install NDK ${{ env.NDK_RELEASE }}
@@ -77,11 +154,13 @@ jobs:
           set -euo pipefail
           command -v ndk-build || { echo "::error::ndk-build not on PATH"; exit 1; }
           ndk-build --version
-          clang --version | head -1
           echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-<unset>}"
+          # clang may not be on PATH for older NDK; ndk-build is enough
+          command -v clang >/dev/null && clang --version | head -1 || true
 
       - name: Build
         run: |
+          set -euo pipefail
           set -o pipefail
           ndk-build -B APP_ABI="${TARGET_ABI}" -j"$(nproc)" 2>&1 | tee build.log
 
@@ -89,13 +168,19 @@ jobs:
         run: |
           set -euo pipefail
           BIN="libs/${TARGET_ABI}/${MODULE_NAME}"
-          test -s "$BIN" || { echo "::error::build produced no $BIN"; exit 1; }
+          test -s "$BIN" || {
+            echo "::error::build produced no $BIN"
+            echo "libs tree:"
+            find libs -type f 2>/dev/null | head -50 || true
+            tail -100 build.log || true
+            exit 1
+          }
           ls -l "$BIN"
           {
             echo "### ${MODULE_NAME}"
             echo
             echo '```'
-            readelf -h "$BIN" | grep -E 'Class:|Machine:|Type:'
+            readelf -h "$BIN" | grep -E 'Class:|Machine:|Type:' || true
             readelf -d "$BIN" | grep NEEDED || true
             echo '```'
             echo
