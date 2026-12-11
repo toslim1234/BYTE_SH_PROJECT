@@ -1,0 +1,32 @@
+# build outputs (CI rebuilds these)
+obj/
+libs/
+build.log
+elf-info.txt
+*.o
+*.a
+*.so
+*.sha256
+
+# editor / backup
+*.bak
+*.orig
+*.rej
+*~
+
+# stray junk file from an old shell redirect (name literally contains ")")
+d_name)
+
+# prebuilt ABI payloads we never build for (keep only arm64-v8a)
+jni/include/external/curl-android-armeabi
+jni/include/external/curl-android-armeabi-v7a
+jni/include/external/curl-android-mips
+jni/include/external/curl-android-mips64
+jni/include/external/curl-android-x86
+jni/include/external/curl-android-x86_64
+jni/include/external/openssl-android-armeabi
+jni/include/external/openssl-android-armeabi-v7a
+jni/include/external/openssl-android-mips
+jni/include/external/openssl-android-mips64
+jni/include/external/openssl-android-x86
+jni/include/external/openssl-android-x86_64

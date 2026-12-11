@@ -1,0 +1,1 @@
+D:\ANDROID-STUDIO_SDK\ndk\21.0.6113669\ndk-build.cmd

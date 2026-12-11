@@ -1,0 +1,133 @@
+name: build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  NDK_RELEASE: r21e
+  NDK_ZIP_URL: https://dl.google.com/android/repository/android-ndk-r21e-linux-x86_64.zip
+  TARGET_ABI: arm64-v8a
+  MODULE_NAME: test.sh
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  native:
+    name: ndk-build (${{ github.ref_name }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Preflight
+        run: |
+          set -euo pipefail
+          echo "sha: $(git rev-parse --short HEAD)"
+          echo "branch: ${GITHUB_REF}"
+          test -f jni/Android.mk      || { echo "::error::jni/Android.mk missing"; exit 1; }
+          test -f jni/Application.mk  || { echo "::error::jni/Application.mk missing"; exit 1; }
+          for f in libcurl.a libssl.a libcrypto.a; do
+            ls -l jni/include/external/*-${TARGET_ABI}/lib/$f >/dev/null \
+              || { echo "::error::prebuilt $f missing for ${TARGET_ABI}"; exit 1; }
+          done
+          cat jni/Application.mk
+          # Known trap: zip.cpp is not in LOCAL_SRC_FILES. Safe today (dead code,
+          # --gc-sections drops it) but will break the link the moment it is called.
+          if grep -q 'zip_open' jni/src/Memory/Memory.cpp && ! grep -q 'zip\.cpp' jni/Android.mk; then
+            echo "::warning file=jni/Android.mk::zip.cpp not compiled (dead code today, link error if used)"
+          fi
+
+      - name: Install NDK ${{ env.NDK_RELEASE }}
+        id: ndk
+        continue-on-error: true
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r21e
+          add-to-path: true
+
+      - name: NDK fallback (direct download)
+        if: steps.ndk.outcome == 'failure'
+        run: |
+          set -euo pipefail
+          echo "::warning::setup-ndk action failed, falling back to direct download"
+          curl -fL --retry 3 --retry-delay 5 -o /tmp/ndk.zip "$NDK_ZIP_URL"
+          unzip -q /tmp/ndk.zip -d "$HOME"
+          echo "$HOME/android-ndk-${NDK_RELEASE}" >> "$GITHUB_PATH"
+          echo "ANDROID_NDK_HOME=$HOME/android-ndk-${NDK_RELEASE}" >> "$GITHUB_ENV"
+
+      - name: Verify toolchain
+        run: |
+          set -euo pipefail
+          command -v ndk-build || { echo "::error::ndk-build not on PATH"; exit 1; }
+          ndk-build --version
+          clang --version | head -1
+          echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-<unset>}"
+
+      - name: Build
+        run: |
+          set -o pipefail
+          ndk-build -B APP_ABI="${TARGET_ABI}" -j"$(nproc)" 2>&1 | tee build.log
+
+      - name: Verify ELF
+        run: |
+          set -euo pipefail
+          BIN="libs/${TARGET_ABI}/${MODULE_NAME}"
+          test -s "$BIN" || { echo "::error::build produced no $BIN"; exit 1; }
+          ls -l "$BIN"
+          {
+            echo "### ${MODULE_NAME}"
+            echo
+            echo '```'
+            readelf -h "$BIN" | grep -E 'Class:|Machine:|Type:'
+            readelf -d "$BIN" | grep NEEDED || true
+            echo '```'
+            echo
+            echo "size: $(stat -c%s "$BIN") bytes"
+          } >> "$GITHUB_STEP_SUMMARY"
+          sha256sum "$BIN" | tee "${MODULE_NAME}.sha256"
+
+      - name: Upload build log (failure only)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_id }}
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: byteforce-${{ env.TARGET_ABI }}
+          path: |
+            libs/${{ env.TARGET_ABI }}/${{ env.MODULE_NAME }}
+            ${{ env.MODULE_NAME }}.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Release (tag push only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            libs/${{ env.TARGET_ABI }}/${{ env.MODULE_NAME }}
+            ${{ env.MODULE_NAME }}.sha256
+          fail_on_unmatched_files: true
+          generate_release_notes: true
